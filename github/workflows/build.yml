@@ -1,0 +1,251 @@
+name: Build LiveContainer Plus
+
+# Fetches the LiveContainer source, applies the LiveContainer Plus patches, builds the IPA(s) on a macOS runner and
+# publishes them as a release of this repository. Start it from Actions → Build LiveContainer Plus → Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Source: official, mirror, fork (fork_repo), release (a .zip attached to a release of this repository) or url (source_url)"
+        type: choice
+        default: official
+        options: [official, mirror, fork, release, url]
+      channel:
+        description: "Version for official, mirror and fork sources: nightly = latest commit, stable = latest release"
+        type: choice
+        default: nightly
+        options: [nightly, stable]
+      package:
+        description: "IPA to build"
+        type: choice
+        default: both
+        options: [both, LiveContainer, LiveContainer+SideStore]
+      fork_repo:
+        description: "Fork as owner/name (source = fork)"
+        type: string
+        default: ''
+      release_tag:
+        description: "Release that holds the source .zip (source = release); empty = newest release with a .zip"
+        type: string
+        default: ''
+      source_url:
+        description: "Direct https link to a source .zip (source = url)"
+        type: string
+        default: ''
+      ref:
+        description: "Optional branch, tag or commit; overrides the channel"
+        type: string
+        default: ''
+      app_name:
+        description: "App name"
+        type: string
+        default: 'LiveContainer Plus'
+      bundle_id:
+        description: "Bundle identifier (extensions and libraries follow it); com.kdt.livecontainer updates stock LiveContainer in place"
+        type: string
+        default: 'com.kdt.livecontainer.plus'
+      f_windows:
+        description: "Windows: snapping, layouts, window style, dock, workspaces"
+        type: boolean
+        default: true
+      f_multi_instance:
+        description: "Multiple windows per app"
+        type: boolean
+        default: true
+      f_audio:
+        description: "Audio in multiple windows"
+        type: boolean
+        default: true
+      f_appearance:
+        description: "Appearance: background, Liquid Glass, home screen layouts"
+        type: boolean
+        default: true
+      xcode:
+        description: "Xcode version; empty = the version this LiveContainer source is built with"
+        type: string
+        default: ''
+      strict:
+        description: "Fail if a selected feature cannot be applied to this LiveContainer version"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Apply the patches and publish the patched source only (no build)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  scheme: LiveContainer
+  archive_path: archive
+  SOURCE: ${{ inputs.source }}
+  CHANNEL: ${{ inputs.channel }}
+  FORK_REPO: ${{ inputs.fork_repo }}
+  SOURCE_URL: ${{ inputs.source_url }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  REF_INPUT: ${{ inputs.ref }}
+  INPUT_APP_NAME: ${{ inputs.app_name }}
+  INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+  STRICT: ${{ inputs.strict }}
+  F_WINDOWS: ${{ inputs.f_windows }}
+  F_MULTI: ${{ inputs.f_multi_instance }}
+  F_AUDIO: ${{ inputs.f_audio }}
+  F_APPEARANCE: ${{ inputs.f_appearance }}
+
+concurrency:
+  group: build-livecontainer-plus
+  cancel-in-progress: false
+
+jobs:
+  # Patches the source on a cheap runner first: a version that doesn't fit fails in a minute, and the source tells which
+  # Xcode it needs
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      runner: ${{ steps.xcode.outputs.runner }}
+      xcode: ${{ steps.xcode.outputs.xcode }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Test the snap engine
+        run: |
+          cc -std=c11 -Wall -Wextra -Wno-unknown-pragmas -fsanitize=address,undefined -g \
+            -o snap_engine_test tests/snap_engine_test.c payload/window/LCPlusSnapEngine.c -lm
+          ./snap_engine_test
+
+      - name: Fetch LiveContainer source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUBMODULES: '0'
+        run: |
+          bash scripts/fetch-source.sh
+          echo "commit=$(sed -n 's/^SRC_COMMIT=//p' "$GITHUB_ENV" | tail -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Pick Xcode
+        id: xcode
+        env:
+          XCODE: ${{ inputs.xcode }}
+        run: bash scripts/pick-xcode.sh lc
+
+      - name: Apply LiveContainer Plus
+        run: bash scripts/apply.sh
+
+      - name: Summary
+        run: |
+          {
+            echo "## $APP_NAME"
+            echo "Source: $SRC_DESC"
+            echo "Bundle identifier: \`$BUNDLE_ID\`"
+            echo "Xcode: ${{ steps.xcode.outputs.xcode }} (${{ steps.xcode.outputs.runner }})"
+            echo
+            cat report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package patched source (dry run)
+        if: ${{ inputs.dry_run }}
+        run: |
+          rm -rf lc/.git
+          zip -qr patched-source.zip lc
+      - name: Upload patched source (dry run)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: patched-source
+          path: patched-source.zip
+
+  build:
+    needs: prepare
+    if: ${{ !inputs.dry_run }}
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ needs.prepare.outputs.xcode }}
+
+      - name: Fetch LiveContainer source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: bash scripts/fetch-source.sh
+
+      - name: Apply LiveContainer Plus
+        run: bash scripts/apply.sh
+
+      - name: Build
+        working-directory: lc
+        run: |
+          set -o pipefail
+          project=$(ls -A | grep -i '\.xcodeproj$' | head -1)
+          xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -project "$project" \
+            -sdk iphoneos -arch arm64 -configuration Release 2>&1 | tee ../build.log | xcpretty || exit 1
+          test -d "$archive_path.xcarchive"
+
+      - name: Package IPA
+        working-directory: lc
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          PACKAGE="${PACKAGE:-both}"
+          export scheme archive_path
+          if [ "$PACKAGE" = "LiveContainer" ]; then
+            mv "$archive_path.xcarchive/Products/Applications" Payload
+            rm -rf Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks/SideStore.framework
+            zip -qr "$scheme.ipa" Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+          else
+            test -f .github/build_github.sh || { echo "::error::this source has no .github/build_github.sh, which is required for the SideStore variant"; exit 1; }
+            sh .github/build_github.sh
+          fi
+          mkdir -p ../out
+          if [ "$PACKAGE" != "LiveContainer+SideStore" ]; then
+            cp "$scheme.ipa" "../out/${APP_SLUG}-${REF_LABEL}.ipa"
+          fi
+          if [ "$PACKAGE" != "LiveContainer" ]; then
+            cp "$scheme+SideStore.ipa" "../out/${APP_SLUG}+SideStore-${REF_LABEL}.ipa"
+          fi
+          ls -l ../out
+
+      - name: Upload build log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Summarize build errors
+        if: ${{ failure() }}
+        run: |
+          if [ -f build.log ]; then
+            {
+              echo "## Build errors"
+              echo '```'
+              grep -E "error:" build.log | sort -u | head -40
+              echo '```'
+              echo "A feature that fails to compile can be switched off with its f_* option. The full log is attached as the build-log artifact."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo "**$APP_NAME** (\`$BUNDLE_ID\`), built from $SRC_DESC."
+            echo
+            cat report.md
+          } > release-notes.md
+          gh release create "build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" out/*.ipa \
+            --title "${APP_NAME} build ${GITHUB_RUN_NUMBER} (${REF_LABEL})" \
+            --notes-file release-notes.md \
+            --prerelease
